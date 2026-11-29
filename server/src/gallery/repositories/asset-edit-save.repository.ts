@@ -16,6 +16,9 @@ import { petFacePredicate } from 'src/utils/database.js';
 export type AssetEditSaveRow = Selectable<AssetEditSaveTable>;
 export type AssetEditSaveSource = { asset: Selectable<AssetTable>; exif: Selectable<AssetExifTable> };
 export type AssetEditSaveJournal = {
+  inputPath?: string;
+  inputFileName?: string;
+  inputDigest?: string;
   originalPath: string;
   publishPath: string;
   stagePath: string;
@@ -68,10 +71,17 @@ export class AssetEditSaveRepository {
       .executeTakeFirst();
   }
 
-  create(ownerId: string, assetId: string, dto: AssetEditSaveCreateDto) {
+  create(ownerId: string, assetId: string, dto: AssetEditSaveCreateDto, journal: AssetEditSaveJournal | null = null) {
     return this.db
       .insertInto('asset_edit_save')
-      .values({ ownerId, assetId, ...dto, adjust: dto.adjust ?? null, edits: dto.edits as AssetEditSaveTable['edits'] })
+      .values({
+        ownerId,
+        assetId,
+        ...dto,
+        adjust: dto.adjust ?? null,
+        edits: dto.edits as AssetEditSaveTable['edits'],
+        journal,
+      })
       .returningAll()
       .executeTakeFirstOrThrow();
   }
@@ -127,6 +137,7 @@ export class AssetEditSaveRepository {
       .where((eb) =>
         eb.or([
           eb('asset.originalPath', '=', path),
+          sql<boolean>`${eb.ref('asset_edit_save.journal')}->>'inputPath' = ${path}`,
           sql<boolean>`${eb.ref('asset_edit_save.journal')}->>'originalPath' = ${path}`,
           sql<boolean>`${eb.ref('asset_edit_save.journal')}->>'publishPath' = ${path}`,
           sql<boolean>`${eb.ref('asset_edit_save.journal')}->'sidecar'->>'path' = ${path}`,
@@ -153,7 +164,11 @@ export class AssetEditSaveRepository {
     const operations = await this.getInFlight();
     return new Set(
       operations.flatMap((operation) =>
-        operation.journal ? [operation.journal.originalPath, operation.journal.publishPath] : [],
+        operation.journal
+          ? [operation.journal.inputPath, operation.journal.originalPath, operation.journal.publishPath].filter(
+              (path): path is string => !!path,
+            )
+          : [],
       ),
     );
   }
@@ -257,7 +272,10 @@ export class AssetEditSaveRepository {
             exifImageWidth: output.width,
             exifImageHeight: output.height,
             fileSizeInByte: output.size,
-            colorspace: 'srgb',
+            // Keep the source colour-space marker. The rendered HEIC is already the client's
+            // final file, so forcing sRGB here would make an HDR/P3 original look downgraded in
+            // metadata even though its uploaded bytes remain intact.
+            colorspace: source.exif.colorspace ?? 'srgb',
             dateTimeOriginal: source.exif.dateTimeOriginal ?? current.fileCreatedAt,
             lockedProperties: [
               ...new Set([...(source.exif.lockedProperties ?? []), 'dateTimeOriginal', 'timeZone'] as const),
@@ -335,32 +353,38 @@ export class AssetEditSaveRepository {
             exifImageWidth: output.width,
             exifImageHeight: output.height,
             fileSizeInByte: output.size,
-            colorspace: 'srgb',
+            colorspace: source.exif.colorspace ?? 'srgb',
           })
           .where('assetId', '=', current.id)
           .execute();
         await trx.deleteFrom('asset_edit').where('assetId', '=', current.id).execute();
         await trx.deleteFrom('asset_image_adjust').where('assetId', '=', current.id).execute();
         await trx.updateTable('asset').set({ isEdited: false }).where('id', '=', current.id).execute();
-        // Pet embeddings encode the old pixels; remove identified and unassigned pet boxes before rebuilding.
-        await trx.deleteFrom('asset_face').where('assetId', '=', current.id).where(petFacePredicate).execute();
-        const faces = await trx
-          .selectFrom('asset_face')
-          .selectAll()
-          .where('assetId', '=', current.id)
-          .where('deletedAt', 'is', null)
-          .execute();
-        const dimensions = getDimensions(source.exif);
-        for (const face of faces) {
-          const transformed = transformSavedFace(face, operation.edits, dimensions);
-          if (transformed) {
-            await trx
-              .updateTable('asset_face')
-              .set({ ...transformed, isVisible: true })
-              .where('id', '=', face.id)
-              .execute();
-          } else {
-            await trx.deleteFrom('asset_face').where('id', '=', face.id).execute();
+        // Client-rendered files have arbitrary pixel geometry, so existing face boxes cannot be
+        // transformed from the server-side edit list. Clear them and let face detection rebuild
+        // from the published bytes. Parameter edits keep the historical box transformation.
+        if (operation.journal?.inputPath) {
+          await trx.deleteFrom('asset_face').where('assetId', '=', current.id).execute();
+        } else {
+          await trx.deleteFrom('asset_face').where('assetId', '=', current.id).where(petFacePredicate).execute();
+          const faces = await trx
+            .selectFrom('asset_face')
+            .selectAll()
+            .where('assetId', '=', current.id)
+            .where('deletedAt', 'is', null)
+            .execute();
+          const dimensions = getDimensions(source.exif);
+          for (const face of faces) {
+            const transformed = transformSavedFace(face, operation.edits, dimensions);
+            if (transformed) {
+              await trx
+                .updateTable('asset_face')
+                .set({ ...transformed, isVisible: true })
+                .where('id', '=', face.id)
+                .execute();
+            } else {
+              await trx.deleteFrom('asset_face').where('id', '=', face.id).execute();
+            }
           }
         }
         await trx

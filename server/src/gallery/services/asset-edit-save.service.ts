@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { execFile } from 'node:child_process';
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import {
   access,
   chmod,
@@ -16,8 +17,9 @@ import {
   utimes,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, extname, isAbsolute, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { DiskStorageBackend } from 'src/backends/disk-storage.backend.js';
 import { StorageCore } from 'src/cores/storage.core.js';
@@ -28,6 +30,7 @@ import {
   AssetEditActionItem,
   AssetEditSaveCapabilitiesDto,
   AssetEditSaveCreateDto,
+  AssetEditSaveFileCreateDto,
   AssetEditSaveMode,
   AssetEditSaveResponseDto,
   AssetEditSaveStatus,
@@ -218,6 +221,94 @@ export class AssetEditSaveService extends BaseService {
     });
   }
 
+  async createRendered(
+    auth: AuthDto,
+    id: string,
+    dto: AssetEditSaveFileCreateDto,
+    file: Express.Multer.File,
+  ): Promise<AssetEditSaveResponseDto> {
+    this.rejectSharedLink(auth);
+    await this.requireAccess({ auth, permission: Permission.AssetEditCreate, ids: [id] });
+    if (dto.mode === AssetEditSaveMode.Copy) {
+      await this.requireAccess({ auth, permission: Permission.AssetUpload, ids: [auth.user.id] });
+    }
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Rendered image file is required');
+    }
+
+    const sourceDimensions = await this.mediaRepository.getImageMetadata(file.buffer);
+    if (!sourceDimensions.width || !sourceDimensions.height) {
+      throw new BadRequestException('Rendered image file is invalid');
+    }
+    const inputDigest = createHash('sha1').update(file.buffer).digest('hex');
+
+    return this.databaseRepository.withAssetLock(id, async () => {
+      const existing = await this.assetEditSaveRepository.getByKey(auth.user.id, dto.idempotencyKey);
+      if (existing) {
+        if (
+          existing.assetId !== id ||
+          existing.mode !== dto.mode ||
+          existing.expectedVersion.getTime() !== dto.expectedVersion.getTime() ||
+          existing.journal?.inputFileName !== basename(file.originalname) ||
+          existing.journal?.inputDigest !== inputDigest
+        ) {
+          throw new ConflictException('Idempotency key was used for a different save');
+        }
+        if (!terminalStatuses.has(existing.status)) {
+          await this.jobRepository.queue({ name: JobName.AssetEditSave, data: { id: existing.id } });
+        }
+        return asResponse(existing);
+      }
+
+      const source = await this.assetEditSaveRepository.getSource(id);
+      this.validateSource(source);
+      if (source.asset.updatedAt.getTime() !== dto.expectedVersion.getTime()) {
+        throw new ConflictException('The source image changed since the editor was opened');
+      }
+      await this.assetEditSaveRepository.assertNotSaving(id);
+      if (dto.mode === AssetEditSaveMode.Overwrite) {
+        const capabilities = await this.capabilities(auth, id);
+        if (!capabilities.canOverwrite) {
+          throw new BadRequestException(capabilities.overwriteUnavailableReason!);
+        }
+      }
+
+      const inputFileName = basename(file.originalname) || `${id}.heic`;
+      const extension = extname(inputFileName).toLowerCase() || '.heic';
+      const inputPath = getRelativeNestedPath(
+        StorageFolder.Upload,
+        auth.user.id,
+        `.${dto.idempotencyKey}-edit-save${extension}`,
+      );
+      let operationCreated = false;
+      try {
+        await StorageService.getWriteBackend().put(inputPath, Readable.from(file.buffer), {
+          contentType: file.mimetype || mimeTypes.lookup(inputFileName),
+        });
+        const operation = await this.assetEditSaveRepository.create(
+          auth.user.id,
+          id,
+          {
+            edits: [],
+            mode: dto.mode,
+            expectedVersion: dto.expectedVersion,
+            idempotencyKey: dto.idempotencyKey,
+          },
+          { inputPath, inputFileName, inputDigest } as AssetEditSaveJournal,
+        );
+        operationCreated = true;
+        await logCrossOwnerEdit(this.accessRepository, this.sharedSpaceRepository, this.logger, auth, [id]);
+        await this.jobRepository.queue({ name: JobName.AssetEditSave, data: { id: operation.id } });
+        return asResponse(operation);
+      } catch (error) {
+        if (!operationCreated) {
+          await this.deleteStored(inputPath);
+        }
+        throw error;
+      }
+    });
+  }
+
   async get(auth: AuthDto, assetId: string, operationId: string): Promise<AssetEditSaveResponseDto> {
     this.rejectSharedLink(auth);
     await this.requireAccess({ auth, permission: Permission.AssetRead, ids: [assetId] });
@@ -312,6 +403,10 @@ export class AssetEditSaveService extends BaseService {
   }
 
   private async renderAndCommit(operation: AssetEditSaveRow, workdir: string) {
+    if (operation.journal?.inputPath) {
+      await this.commitRendered(operation);
+      return;
+    }
     const user = await this.userRepository.get(operation.ownerId, {});
     if (!user) {
       throw new NotFoundException('Image save user no longer exists');
@@ -533,6 +628,153 @@ export class AssetEditSaveService extends BaseService {
     }
   }
 
+  private async commitRendered(operation: AssetEditSaveRow) {
+    const journal = operation.journal;
+    if (!journal?.inputPath) {
+      throw new BadRequestException('Rendered image input is missing');
+    }
+    const user = await this.userRepository.get(operation.ownerId, {});
+    if (!user) {
+      throw new NotFoundException('Image save user no longer exists');
+    }
+    await this.requireAccess({ auth: { user }, permission: Permission.AssetEditCreate, ids: [operation.assetId] });
+    if (operation.mode === AssetEditSaveMode.Copy) {
+      await this.requireAccess({ auth: { user }, permission: Permission.AssetUpload, ids: [user.id] });
+    }
+
+    const source = await this.assetEditSaveRepository.getSource(operation.assetId);
+    this.validateSource(source);
+    if (source.asset.updatedAt.getTime() !== operation.expectedVersion.getTime()) {
+      throw new ConflictException('Source image version changed');
+    }
+    const { asset } = source;
+    const inputPath = journal.inputPath;
+    const inputFileName = journal.inputFileName ?? `${asset.id}.heic`;
+    const original = await this.backendMedia.ensureLocalFile(asset.originalPath);
+    const uploaded = await this.backendMedia.ensureLocalFile(inputPath);
+    try {
+      const sourceStat = await stat(original.localPath);
+      const originalDigest = await this.hashFileHex(original.localPath);
+      const dimensions = await this.mediaRepository.getImageMetadata(uploaded.localPath);
+      const outputStat = await stat(uploaded.localPath);
+      const checksum = await this.cryptoRepository.hashFile(uploaded.localPath);
+      const resultAssetId = operation.mode === AssetEditSaveMode.Copy ? this.cryptoRepository.randomUUID() : asset.id;
+      const resultOwnerId = operation.mode === AssetEditSaveMode.Copy ? operation.ownerId : asset.ownerId;
+      const sourcePublishPath =
+        operation.mode === AssetEditSaveMode.Overwrite && isAbsolute(asset.originalPath)
+          ? await realpath(asset.originalPath)
+          : asset.originalPath;
+      const overwriteTarget =
+        operation.mode === AssetEditSaveMode.Overwrite
+          ? await this.resolveUploadedOverwriteTarget(
+              asset.originalPath,
+              sourcePublishPath,
+              asset.originalFileName,
+              inputFileName,
+              operation.id,
+            )
+          : null;
+      const extension = extname(inputFileName).toLowerCase() || '.heic';
+      const relative = getRelativeNestedPath(StorageFolder.Upload, resultOwnerId, `${resultAssetId}${extension}`);
+      const path = overwriteTarget
+        ? overwriteTarget.path
+        : StorageService.getWriteBackend() instanceof DiskStorageBackend
+          ? join(StorageCore.getMediaLocation(), relative)
+          : relative;
+      const publishPath = overwriteTarget ? overwriteTarget.publishPath : path;
+      const originalAsset = await this.assetRepository.getForCopy(asset.id);
+      const oldDerivativeFiles =
+        operation.mode === AssetEditSaveMode.Overwrite
+          ? (originalAsset?.files
+              .filter(
+                (file) =>
+                  [AssetFileType.Thumbnail, AssetFileType.Preview, AssetFileType.FullSize].includes(file.type) &&
+                  file.path !== asset.originalPath &&
+                  file.path !== publishPath,
+              )
+              .map((file) => file.path) ?? [])
+          : [];
+      const oldSourceFiles =
+        overwriteTarget && !overwriteTarget.samePath ? [...new Set([asset.originalPath, sourcePublishPath])] : [];
+      const oldDepth = operation.mode === AssetEditSaveMode.Overwrite ? await this.spatialSceneRepository.get(asset.id) : null;
+      const oldFiles = [...oldDerivativeFiles, ...oldSourceFiles, ...(oldDepth ? [oldDepth.path] : [])];
+      const journal: AssetEditSaveJournal = {
+        inputPath,
+        inputFileName,
+        inputDigest: operation.journal?.inputDigest,
+        originalPath: asset.originalPath,
+        publishPath,
+        stagePath: `${publishPath}.gallery-save-${operation.id}.tmp`,
+        backupPath: overwriteTarget?.samePath ? `${publishPath}.gallery-save-${operation.id}.bak` : null,
+        originalDigest,
+        outputDigest: checksum.toString('hex'),
+        resultAssetId,
+        newFiles: [],
+        oldFiles,
+        retiredOriginalPaths: oldSourceFiles,
+        originalStat: {
+          mode: sourceStat.mode,
+          uid: sourceStat.uid,
+          gid: sourceStat.gid,
+          mtime: sourceStat.mtime.toISOString(),
+          atime: sourceStat.atime.toISOString(),
+        },
+      };
+      operation = await this.assetEditSaveRepository.update(operation.id, {
+        journal,
+        status: AssetEditSaveStatus.Publishing,
+      });
+      const derivatives = await this.renderDerivatives(
+        uploaded.localPath,
+        resultAssetId,
+        resultOwnerId,
+        operation.id,
+        async (files) => {
+          journal.newFiles = files;
+          operation = await this.assetEditSaveRepository.update(operation.id, { journal });
+        },
+      );
+      await this.stageFile(
+        uploaded.localPath,
+        journal.stagePath,
+        sourceStat,
+        operation.mode === AssetEditSaveMode.Overwrite,
+        original.localPath,
+      );
+      if ((await this.digestStored(journal.stagePath)) !== journal.outputDigest) {
+        throw new Error('Staged image failed validation');
+      }
+      if (journal.backupPath) {
+        await this.copyStored(publishPath, journal.backupPath);
+        if ((await this.digestStored(journal.backupPath)) !== journal.originalDigest) {
+          throw new ConflictException('Source changed before backup');
+        }
+      }
+      if ((await this.digestStored(asset.originalPath)) !== originalDigest) {
+        throw new ConflictException('Source file changed during rendering');
+      }
+      await this.requireAccess({ auth: { user }, permission: Permission.AssetEditCreate, ids: [operation.assetId] });
+      journal.publicationStarted = true;
+      operation = await this.assetEditSaveRepository.update(operation.id, { journal });
+      await this.publish(journal.stagePath, publishPath, Boolean(journal.backupPath));
+      const publishedStat = isAbsolute(publishPath) ? await stat(publishPath) : null;
+      const modifiedAt = publishedStat?.mtime ?? new Date();
+      await this.assetEditSaveRepository.commit(operation, source, {
+        path,
+        filename: overwriteTarget?.filename ?? inputFileName,
+        checksum,
+        size: outputStat.size,
+        ...dimensions,
+        modifiedAt,
+        thumbhash: derivatives.thumbhash,
+        files: derivatives.files,
+      });
+    } finally {
+      await uploaded.cleanup();
+      await original.cleanup();
+    }
+  }
+
   private async renderDerivatives(
     input: string,
     assetId: string,
@@ -709,6 +951,37 @@ export class AssetEditSaveService extends BaseService {
     };
   }
 
+  private async resolveUploadedOverwriteTarget(
+    originalPath: string,
+    sourcePublishPath: string,
+    originalFileName: string,
+    inputFileName: string,
+    operationId: string,
+  ): Promise<{ path: string; publishPath: string; filename: string; samePath: boolean }> {
+    const ext = extname(inputFileName).toLowerCase() || extname(originalFileName).toLowerCase() || '.heic';
+    if (extname(originalFileName).toLowerCase() === ext) {
+      return { path: originalPath, publishPath: sourcePublishPath, filename: inputFileName, samePath: true };
+    }
+    for (const suffix of ['', '-edited', `-edited-${operationId.slice(0, 8)}`]) {
+      const candidatePublishPath = replaceFilenameExtension(sourcePublishPath, `${suffix}${ext}`);
+      if (!(await this.storedExists(candidatePublishPath))) {
+        return {
+          path: replaceFilenameExtension(originalPath, `${suffix}${ext}`),
+          publishPath: candidatePublishPath,
+          filename: replaceFilenameExtension(inputFileName, `${suffix}${ext}`),
+          samePath: false,
+        };
+      }
+    }
+    const fallbackSuffix = `-edited-${operationId}`;
+    return {
+      path: replaceFilenameExtension(originalPath, `${fallbackSuffix}${ext}`),
+      publishPath: replaceFilenameExtension(sourcePublishPath, `${fallbackSuffix}${ext}`),
+      filename: replaceFilenameExtension(inputFileName, `${fallbackSuffix}${ext}`),
+      samePath: false,
+    };
+  }
+
   private async storedExists(path: string): Promise<boolean> {
     if (isAbsolute(path)) {
       try {
@@ -802,6 +1075,7 @@ export class AssetEditSaveService extends BaseService {
 
   private async cleanupJournal(journal: AssetEditSaveJournal, removeOutput: boolean) {
     const paths = [
+      journal.inputPath,
       journal.stagePath,
       journal.backupPath,
       journal.sidecar?.stagePath,
