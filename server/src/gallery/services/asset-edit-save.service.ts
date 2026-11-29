@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { execFile } from 'node:child_process';
-import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs';
 import {
   access,
   chmod,
@@ -18,8 +18,8 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { DiskStorageBackend } from 'src/backends/disk-storage.backend.js';
 import { StorageCore } from 'src/cores/storage.core.js';
@@ -696,7 +696,8 @@ export class AssetEditSaveService extends BaseService {
           : [];
       const oldSourceFiles =
         overwriteTarget && !overwriteTarget.samePath ? [...new Set([asset.originalPath, sourcePublishPath])] : [];
-      const oldDepth = operation.mode === AssetEditSaveMode.Overwrite ? await this.spatialSceneRepository.get(asset.id) : null;
+      const oldDepth =
+        operation.mode === AssetEditSaveMode.Overwrite ? await this.spatialSceneRepository.get(asset.id) : null;
       const oldFiles = [...oldDerivativeFiles, ...oldSourceFiles, ...(oldDepth ? [oldDepth.path] : [])];
       const journal: AssetEditSaveJournal = {
         inputPath,
