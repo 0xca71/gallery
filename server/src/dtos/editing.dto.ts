@@ -159,6 +159,14 @@ const AssetEditSaveCreateSchema = AssetEditsCreateSchema.extend({
   idempotencyKey: z.uuidv4().describe('Reuse this key when retrying the same save'),
 }).meta({ id: 'AssetEditSaveCreateDto' });
 
+const AssetEditSaveFileCreateSchema = z
+  .object({
+    mode: AssetEditSaveModeSchema,
+    expectedVersion: isoDatetimeToDate.describe('Asset updatedAt when the editor was opened'),
+    idempotencyKey: z.uuidv4().describe('Reuse this key when retrying the same save'),
+  })
+  .meta({ id: 'AssetEditSaveFileCreateDto' });
+
 const AssetEditSaveResponseSchema = z
   .object({
     id: z.uuidv4(),
@@ -182,5 +190,6 @@ const AssetEditSaveCapabilitiesSchema = z
   .meta({ id: 'AssetEditSaveCapabilitiesDto' });
 
 export class AssetEditSaveCreateDto extends createZodDto(AssetEditSaveCreateSchema) {}
+export class AssetEditSaveFileCreateDto extends createZodDto(AssetEditSaveFileCreateSchema) {}
 export class AssetEditSaveResponseDto extends createZodDto(AssetEditSaveResponseSchema) {}
 export class AssetEditSaveCapabilitiesDto extends createZodDto(AssetEditSaveCapabilitiesSchema) {}

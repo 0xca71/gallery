@@ -7295,6 +7295,27 @@ export function getAssetEditSaveCapabilities({ id }: {
     }));
 }
 /**
+ * Save a client-rendered image to a new or original file
+ */
+export function saveAssetEditFile({ id, body }: {
+    id: string;
+    body: {
+        expectedVersion: string;
+        file: Blob;
+        idempotencyKey: string;
+        mode: Mode;
+    };
+}, opts?: Oazapfts.RequestOpts) {
+    return oazapfts.ok(oazapfts.fetchJson<{
+        status: 201;
+        data: AssetEditSaveResponseDto;
+    }>(`/assets/${encodeURIComponent(id)}/edit-save/file`, oazapfts.multipart({
+        ...opts,
+        method: "POST",
+        body
+    })));
+}
+/**
  * Get an image file save operation
  */
 export function getAssetEditSave({ id, operationId }: {
@@ -12901,6 +12922,10 @@ export enum AssetEditSaveFormat {
     Jpeg = "jpeg",
     Png = "png",
     Webp = "webp"
+}
+export enum Mode {
+    Copy = "copy",
+    Overwrite = "overwrite"
 }
 export enum AssetMediaSize {
     Original = "original",
