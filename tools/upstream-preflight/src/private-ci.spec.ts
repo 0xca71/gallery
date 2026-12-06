@@ -20,6 +20,11 @@ type Workflow = {
       if?: string;
       uses?: string;
       needs?: string | string[];
+      strategy?: {
+        matrix?: {
+          include?: Array<Record<string, unknown>>;
+        };
+      };
       steps?: WorkflowStep[];
     }
   >;
@@ -85,15 +90,26 @@ describe('private CI workflow policy', () => {
     const config = workflow('custom-docker.yml');
     expect(Object.keys(config.on)).toEqual(['workflow_dispatch']);
     expect(config.jobs.server.if).toBeUndefined();
+    expect(config.jobs.merge.if).toBeUndefined();
+    expect(config.jobs.server.strategy?.matrix?.include).toEqual([
+      { platform: 'linux/amd64', arch: 'amd64', runner: 'ubuntu-latest' },
+      { platform: 'linux/arm64', arch: 'arm64', runner: 'ubuntu-24.04-arm' },
+    ]);
     const build = config.jobs.server.steps?.find((step) =>
       step.uses?.startsWith('docker/build-push-action@'),
     );
     expect(build?.with).toMatchObject({
       context: '.',
       file: 'server/Dockerfile',
-      platforms: 'linux/amd64',
-      push: true,
+      platforms: '${{ matrix.platform }}',
+      outputs:
+        'type=image,"name=${{ env.IMAGE }}",push-by-digest=true,name-resolution=short,push=true',
     });
+    expect(config.jobs.merge.needs).toBe('server');
+    const mergeStep = config.jobs.merge.steps?.find(
+      (step) => step.name === 'Create manifest list and push',
+    );
+    expect(mergeStep?.run).toContain('docker buildx imagetools create');
   });
 
   it('has no dangling local reusable workflow or job dependencies after retirement', () => {
