@@ -14,7 +14,7 @@ The Adjust panel's state: exposure, contrast, saturation and invert, saved throu
 */
 export class ImageAdjustManager {
   /** Which half of the transform panel shows: the Adjust sliders or Immich's crop grid. */
-  mode = $state<'edit' | 'crop'>('edit');
+  mode = $state<'edit' | 'crop'>('crop');
 
   exposure = $state(0);
   contrast = $state(0);
@@ -48,7 +48,7 @@ export class ImageAdjustManager {
   }
 
   reset() {
-    this.mode = 'edit';
+    this.mode = 'crop';
     this.#set(NEUTRAL_IMAGE_ADJUST);
     this.#saved = { ...NEUTRAL_IMAGE_ADJUST };
   }

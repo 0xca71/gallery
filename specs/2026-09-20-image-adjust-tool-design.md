@@ -8,7 +8,7 @@ parameters and rendered into the asset's edited thumbnails, so the original file
 can be undone in the app. A downloaded or re-uploaded copy is a flat file with the adjustment baked in.
 
 The editor shows the controls inside the Transform tool: a toggle below Orientation switches between the sliders
-(Edit, the default) and Immich's aspect-ratio grid (Crop). Both belong to one Save.
+(Edit) and Immich's aspect-ratio grid (Crop, the default on entry and re-entry). Both belong to one Save.
 
 ## Roadmap
 

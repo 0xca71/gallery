@@ -51,6 +51,7 @@ describe(ImageAdjustManager.name, () => {
 
     await manager.load('asset-1');
 
+    expect(manager.mode).toBe('crop');
     expect(manager.current).toEqual(stored);
     expect(manager.hasChanges).toBe(false);
     expect(manager.canReset).toBe(true);
@@ -81,13 +82,13 @@ describe(ImageAdjustManager.name, () => {
     expect(manager.filter).toBe('saturate(0)');
   });
 
-  it('returns to the sliders and neutral values on reset', () => {
-    manager.mode = 'crop';
+  it('returns to crop and neutral values on reset', () => {
+    manager.mode = 'edit';
     manager.contrast = 10;
 
     manager.reset();
 
-    expect(manager.mode).toBe('edit');
+    expect(manager.mode).toBe('crop');
     expect(manager.canReset).toBe(false);
     expect(manager.hasChanges).toBe(false);
   });
